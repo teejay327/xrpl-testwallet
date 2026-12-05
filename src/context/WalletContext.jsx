@@ -91,7 +91,7 @@ const WalletProvider = ({ children }) => {
       try {
         const migratedAccounts = await Promise.all(
           originalAccounts.map((account) => {
-            encryptLegacyAccount(account, encryptionKey)
+            return encryptLegacyAccount(account, encryptionKey)
           })
         );
 
