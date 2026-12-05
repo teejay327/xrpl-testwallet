@@ -41,11 +41,21 @@ const WalletProvider = ({ children }) => {
   const { encryptionKey } = useLock();
   const [migrationPending, setMigrationPending] = useState(false);
 
+  const storageLoadFailed = useRef(false);
+
   const [accounts, setAccounts] = useState(() => {
     try {
       const stored = JSON.parse(localStorage.getItem(LS_ACCOUNTS) || "[]");
-      return Array.isArray(stored) ? stored : [];
+      
+      if (!Array.isArray(stored)) {
+        throw new Error("Invalid stored account structure");
+      }
+
+      return stored;
+
     } catch {
+      storageLoadFailed.current = true;
+      console.error("Failed to load storage account structure");
       return [];
     }
   });
@@ -129,12 +139,17 @@ const WalletProvider = ({ children }) => {
   }, [accounts]);
 
   useEffect(() => {
-    if (activeId) {
-      localStorage.setItem(LS_ACTIVE, activeId);
-    } else {
-      localStorage.removeItem(LS_ACTIVE);
+    if (storageLoadFailed.current) {
+      console.warn("Account persistence blocked due to storage loading failure");
+      return;
     }
-  }, [activeId]);
+    
+    if (accounts.some(isLegacySigningAccount)) {
+      return;
+    }
+
+    localStorage.setItem(LS_ACCOUNTS, JSON.stringify(accounts));
+  }, [accounts]);
 
   const activeAccount = useMemo(() => {
     return accounts.find((a) => a.id === activeId) || null;
