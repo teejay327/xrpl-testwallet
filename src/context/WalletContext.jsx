@@ -48,7 +48,7 @@ const WalletProvider = ({ children }) => {
       const stored = JSON.parse(localStorage.getItem(LS_ACCOUNTS) || "[]");
       
       if (!Array.isArray(stored)) {
-        throw new Error("Error - invalid stored account structure");
+        throw new Error("Invalid stored account structure");
       }
 
       return stored;
