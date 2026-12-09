@@ -55,7 +55,7 @@ const WalletProvider = ({ children }) => {
 
     } catch {
       storageLoadFailed.current = true;
-      console.error("Failed to load storage account structure");
+      console.error("Error: Failed to load storage account structure");
       return [];
     }
   });
