@@ -174,7 +174,7 @@ const LockProvider = ({ children }) => {
   // }
 
   useEffect(() => {
-    if (isLocked) {
+    if (!hasPassword || isLocked) {
       return;
     }
 
@@ -203,7 +203,7 @@ const LockProvider = ({ children }) => {
       window.removeEventListener("click", resetTimer);
       window.removeEventListener("touchstart", resetTimer);
     };
-  }, [isLocked]);
+  }, [hasPassword, isLocked]);
 
   return (
     <LockContext.Provider
