@@ -131,6 +131,11 @@ const WalletProvider = ({ children }) => {
 
   // Persist
   useEffect(() => {
+    if (storageLoadFailed.current) {
+      console.warn("Account persistence blocked due to storage loading failure");
+      return;
+    }
+
     if (accounts.some(isLegacySigningAccount)) {
       return;
     }
