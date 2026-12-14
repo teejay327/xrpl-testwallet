@@ -26,6 +26,11 @@ const [loadingBalances,setLoadingBalances] = useState(false);
 const [pendingAccount, setPendingAccount] = useState(null);
 const [showPasswordSetup, setShowPasswordSetup] = useState(false);
 const [revealedSeed, setRevealedSeed] = useState("");
+const [pendingBackup, setPendingBackup] = useState(null);
+const [backupPassword, setBackupPassword] = useState("");
+const [importBusy, setImportBusy] = useState(false);
+const [backupNotice, setBackupNotice] = useState("");
+const [backupError, setBackupError] = useState("");
 
 const canSign = (account) => Boolean(account.seed || account.encryptedSeed);
 
@@ -209,50 +214,85 @@ const onImport = () => {
     renameAccount(account.id, trimmedLabel);
   };
 
-  const handleImport = async(event) => {
-    const file = event.target.files?.[0];
+  const handleExport = () => {
+    setBackupError("");
+    setBackupNotice("");
+    try {
+      exportAccounts();
+      setBackupNotice("Backup prepared for download. Keep the original wallet password.");
+    } catch (error) {
+      setBackupError(error.message || "Wallet export failed");
+    }
+  };
 
+  const finishImport = async (backup, password = "") => {
+    setImportBusy(true);
+    setBackupError("");
+    setBackupNotice("");
+
+    try {
+      await importAccounts(backup, password);
+      setPendingBackup(null);
+      setBackupNotice("Import complete. Existing wallet addresses were kept.");
+    } catch (error) {
+      setBackupError(error.message || "Import failed - no new accounts were added.");
+    } finally {
+      setBackupPassword("");
+      setImportBusy(false);
+    }
+  };
+
+  const handleImport = async (event) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
     if (!file) return;
 
-    event.target.value = "";
+    setPendingBackup(null);
+    setBackupPassword("");
+    setBackupError("");
+    setBackupNotice("");
 
-    const text = await file.text();
-    
-    let importedAccounts;
-
-    try {
-      importedAccounts = JSON.parse(text);
-    } catch(error) {
-      console.error("Invalid backup JSON:", error);
-      alert("Import failed - selected file not valid JSON");
+    if (!encryptionKey) {
+      setBackupError("Create or unlock your wallet before importing a backup.");
       return;
     }
 
-    if (!Array.isArray(importedAccounts)) {
-      console.error("Imported backup is not an array");
+    let backup;
+    try {
+      backup = JSON.parse(await file.text());
+    } catch {
+      setBackupError("Import failed - selected file is not valid JSON.");
       return;
     }
 
-    console.log("Valid account array:", importedAccounts.length);
+    if (!Array.isArray(backup)) {
+      if (
+        backup?.format !== "xrpl-wallet-backup" ||
+        backup.version !== 1 ||
+        !Array.isArray(backup.accounts)
+      ) {
+        setBackupError("Unsupported wallet backup format.");
+        return;
+      }
 
-    const validAccounts = importedAccounts;
-
-    console.log("Valid accounts:", validAccounts.length);
-
-    //const existingAddresses = accounts.map((account) => account.address);
-
-    const newAccounts = validAccounts;
-
-    console.log("New accounts:", newAccounts.length);
-
-    try {
-      await importAccounts(newAccounts);
-      console.log("Import completed:", newAccounts.length, "new accounts");
-    } catch(error) {
-      console.error("Account import failed", error);
-      alert("Import failed - no new accounts were added.")
+      if (backup.accounts.some((account) => account?.encryptedSeed)) {
+        setPendingBackup(backup);
+        return;
+      }
     }
-  }
+
+    await finishImport(backup);
+  };
+
+  // Clear the password prompt if the wallet locks.
+  useEffect(() => {
+    if (!encryptionKey) {
+      setPendingBackup(null);
+      setBackupPassword("");
+      setRevealedId(null);
+      setRevealedSeed("");
+    }
+  }, [encryptionKey]);
 
   useEffect(() => {
     const loadBalances = async() => {
@@ -381,12 +421,8 @@ const onImport = () => {
             <PasswordSetup 
               message="Create a password before adding your first wallet"
               onSuccess={() => {
-                if (pendingAccount) {
-                  setShowPasswordSetup(false);
-                  // addAccount(pendingAccount);
-                }
-                // setPendingAccount(null);
-                // setShowPasswordSetup(false);
+                // The existing pending-account effect stores an account, if any.
+                setShowPasswordSetup(false);
               }}
             />
           )}
@@ -442,7 +478,8 @@ const onImport = () => {
         <Button
           variant="secondary"
           size="sm"
-          onClick={exportAccounts}
+          onClick={handleExport}
+          disabled={!encryptionKey || accounts.length === 0 || importBusy}
         >
           Export Wallets
         </Button>
@@ -450,7 +487,15 @@ const onImport = () => {
         <Button
           variant="secondary"
           size="sm"
-          onClick={() => fileInputRef.current?.click()}
+          onClick={() => {
+            if (!encryptionKey) {
+              setBackupNotice("");
+              setBackupError("Create or unlock your wallet before importing a backup.");
+              return;
+            }
+            fileInputRef.current?.click();
+          }}
+          disabled={importBusy}
         >
           Import Wallets
         </Button>
@@ -463,6 +508,63 @@ const onImport = () => {
           onChange={handleImport}
         />
       </div>
+
+      {pendingBackup && (
+        <div className="mx-auto grid w-full max-w-sm gap-2 rounded-lg border border-slate-800 bg-slate-900/40 p-3">
+          <Label>Original backup password</Label>
+          <div className="text-xs text-slate-400">
+            Enter the password used when this backup was exported.
+          </div>
+          <input
+            type="password"
+            className="w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+            autoComplete="off"
+            value={backupPassword}
+            onChange={(event) => setBackupPassword(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && backupPassword && !importBusy) {
+                event.preventDefault();
+                finishImport(pendingBackup, backupPassword);
+              }
+            }}
+            disabled={importBusy}
+          />
+          <div className="flex gap-2">
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={importBusy || !backupPassword}
+              onClick={() => finishImport(pendingBackup, backupPassword)}
+            >
+              {importBusy ? "Importing..." : "Restore wallets"}
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={importBusy}
+              onClick={() => {
+                setPendingBackup(null);
+                setBackupPassword("");
+                setBackupError("");
+              }}
+            >
+              Cancel
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {backupError && (
+        <div role="alert" className="text-center text-xs text-rose-400">
+          {backupError}
+        </div>
+      )}
+
+      {backupNotice && (
+        <div role="status" className="text-center text-xs text-emerald-300">
+          {backupNotice}
+        </div>
+      )}
 
       <Card>
         <CardHeader>
@@ -479,6 +581,10 @@ const onImport = () => {
           {sortedAccounts.map((a) => {
             const active = a.id === activeId;
 
+            if (active) {
+              console.log("UI active account:", a.label, a.id);
+            }
+
             return(
               <div
                 key={a.id}
@@ -490,7 +596,11 @@ const onImport = () => {
                 <button
                   type="button"
                   className="text-left"
-                  onClick={() => selectAccount(a.id)}
+
+                  onClick={() => {
+                    console.log("Account clicked:", a.label, a.id);
+                    selectAccount(a.id);
+                  }}
                   title="Select this account"
                 >
                   <div className="flex items-center gap-2 font-semibold text-slate-100">

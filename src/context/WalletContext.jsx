@@ -1,7 +1,6 @@
 import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { useLock } from "./LockContext.jsx";
-import { encryptSeed } from "../utils/crypto.js";
-import { decryptSeed } from "../utils/crypto.js";
+import { encryptSeed, decryptSeed, deriveEncryptionKey, base64ToBytes } from "../utils/crypto.js";
 import * as xrpl from "xrpl";
 
 const isLegacySigningAccount = account => Boolean(account?.seed);
@@ -32,13 +31,229 @@ const accountsUnchanged = (originalAccounts, currentAccounts) => {
   );
 };
 
+// Version 1 matches the existing parameters in utils/crypto.js.
+const BACKUP_FORMAT = "xrpl-wallet-backup";
+const BACKUP_VERSION = 1;
+const BACKUP_ENCRYPTION = {
+  algorithm: "AES-GCM",
+  keyLength: 256,
+  kdf: "PBKDF2",
+  hash: "SHA-256",
+  iterations: 250_000
+};
+
+const decodeBackupSalt = (salt) => {
+  try {
+    if (typeof salt !== "string") throw new Error();
+    const bytes = base64ToBytes(salt);
+    if (bytes.length !== 16) throw new Error();
+    return bytes;
+  } catch {
+    throw new Error("Backup has an invalid encryption salt");
+  }
+};
+
+const validEncryptedSeed = (encryptedSeed) => {
+  try {
+    return Boolean(
+      encryptedSeed &&
+      typeof encryptedSeed.ciphertext === "string" &&
+      typeof encryptedSeed.iv === "string" &&
+      base64ToBytes(encryptedSeed.iv).length === 12 &&
+      base64ToBytes(encryptedSeed.ciphertext).length > 16
+    );
+  } catch {
+    return false;
+  }
+};
+
+// Export only the supported account fields; never export a plaintext seed.
+const buildBackup = (accounts, encryptionKey, encryptionSalt) => {
+  if (!encryptionKey || !encryptionSalt) {
+    throw new Error("Unlock the wallet before exporting");
+  }
+
+  if (accounts.some(isLegacySigningAccount)) {
+    throw new Error("Cannot export wallets while legacy seed migration is pending");
+  }
+
+  decodeBackupSalt(encryptionSalt);
+
+  return {
+    format: BACKUP_FORMAT,
+    version: BACKUP_VERSION,
+    encryption: { ...BACKUP_ENCRYPTION, salt: encryptionSalt },
+    accounts: accounts.map((account) => {
+      const record = {
+        id: account.id,
+        label: account.label,
+        address: account.address
+      };
+
+      if (account.encryptedSeed) {
+        if (!validEncryptedSeed(account.encryptedSeed)) {
+          throw new Error("Cannot export a malformed encrypted seed");
+        }
+        record.encryptedSeed = {
+          ciphertext: account.encryptedSeed.ciphertext,
+          iv: account.encryptedSeed.iv
+        };
+      }
+
+      return record;
+    })
+  };
+};
+
+// Legacy arrays remain supported. A portable backup uses its own salt and password.
+const prepareImportedAccounts = async (backup, backupPassword, encryptionKey) => {
+  if (!encryptionKey) {
+    throw new Error("Create or unlock your wallet before importing");
+  }
+
+  const portable = !Array.isArray(backup);
+  let records = backup;
+  let sourceKey = encryptionKey;
+
+  if (portable) {
+    if (
+      backup?.format !== BACKUP_FORMAT ||
+      backup.version !== BACKUP_VERSION ||
+      !Array.isArray(backup.accounts)
+    ) {
+      throw new Error("Unsupported wallet backup format");
+    }
+
+    const metadata = backup.encryption;
+
+    if (
+      !metadata ||
+      Object.entries(BACKUP_ENCRYPTION).some(
+        ([name, value]) => metadata[name] !== value
+      )
+    ) {
+      throw new Error("Unsupported backup encryption parameters");
+    }
+
+    const backupSalt = decodeBackupSalt(metadata.salt);
+    records = backup.accounts;
+
+    if (records.some((account) => account?.encryptedSeed)) {
+      if (typeof backupPassword !== "string" || !backupPassword.length) {
+        throw new Error("Enter the original backup password");
+      }
+      sourceKey = await deriveEncryptionKey(backupPassword, backupSalt);
+    }
+  }
+
+  // Validate and encrypt every record before updating React state.
+  return Promise.all(
+    records.map(async (account) => {
+      if (!account || typeof account !== "object" || Array.isArray(account)) {
+        throw new Error("Invalid account record");
+      }
+
+      if (
+        typeof account.address !== "string" ||
+        !xrpl.isValidClassicAddress(account.address)
+      ) {
+        throw new Error("Imported account has an invalid XRPL address");
+      }
+
+      if (typeof account.label !== "string" || !account.label.trim()) {
+        throw new Error("Imported account must have a valid label");
+      }
+
+      const hasSeed = Object.hasOwn(account, "seed");
+      const hasEncryptedSeed = Object.hasOwn(account, "encryptedSeed");
+
+      if (hasSeed && hasEncryptedSeed) {
+        throw new Error("Account contains both seed formats - verification required");
+      }
+
+      if (portable && hasSeed) {
+        throw new Error("Portable backups must not contain plaintext seeds");
+      }
+
+      // New local IDs avoid collisions with IDs already in this installation.
+      const securedAccount = {
+        id: crypto.randomUUID(),
+        label: account.label.trim(),
+        address: account.address
+      };
+
+      let seed;
+
+      if (hasSeed) {
+        if (typeof account.seed !== "string" || !account.seed) {
+          throw new Error("Imported account contains an invalid seed");
+        }
+        seed = account.seed;
+      } else if (hasEncryptedSeed) {
+        if (!validEncryptedSeed(account.encryptedSeed)) {
+          throw new Error("Imported account contains a malformed encrypted seed");
+        }
+        try {
+          seed = await decryptSeed(account.encryptedSeed, sourceKey);
+        } catch {
+          throw new Error(
+            portable
+              ? "Cannot decrypt backup - check the original password and backup file"
+              : "Cannot decrypt legacy backup with this wallet key"
+          );
+        }
+      }
+
+      if (hasSeed || hasEncryptedSeed) {
+        let wallet;
+        try {
+          wallet = xrpl.Wallet.fromSeed(seed);
+        } catch {
+          throw new Error("Imported account contains an invalid seed");
+        }
+
+        if (wallet.classicAddress !== account.address) {
+          throw new Error("Imported seed does not match the account address");
+        }
+
+        // Re-encrypt under the destination wallet's key, with a fresh IV.
+        securedAccount.encryptedSeed = await encryptSeed(seed, encryptionKey);
+      }
+
+      return securedAccount;
+    })
+  );
+};
+
+const mergeImportedAccounts = (currentAccounts, securedAccounts) => {
+  const existingAddresses = new Set(
+    currentAccounts.map((account) => account.address)
+  );
+
+  const newAccounts = securedAccounts.filter((account) => {
+    if (existingAddresses.has(account.address)) return false;
+    existingAddresses.add(account.address);
+    return true;
+  });
+
+  return newAccounts.length
+    ? [...currentAccounts, ...newAccounts]
+    : currentAccounts;
+};
+
 const WalletContext = createContext(null);
 
 const LS_ACCOUNTS = "xrpl_accounts_v1";
 const LS_ACTIVE = "xrpl_active_account_v1";
 
 const WalletProvider = ({ children }) => {
-  const { encryptionKey } = useLock();
+  const { encryptionKey, encryptionSalt } = useLock();
+  const currentKey = useRef(encryptionKey);
+
+  useEffect(() => {
+    currentKey.current = encryptionKey;
+    return () => { currentKey.current = null; };
+  }, [encryptionKey]);
   const [migrationPending, setMigrationPending] = useState(false);
 
   const storageLoadFailed = useRef(false);
@@ -84,6 +299,22 @@ const WalletProvider = ({ children }) => {
       return null;
     }
   });
+
+  useEffect(() => {
+    if (storageLoadFailed.current) return;
+
+    const validId = accounts.some((account) => account.id === activeId)
+      ? activeId
+      : accounts[0]?.id || null;
+
+    if (validId !== activeId) setActiveId(validId);
+
+    if (validId) {
+      localStorage.setItem(LS_ACTIVE, validId);
+    } else {
+      localStorage.removeItem(LS_ACTIVE);
+    }
+  }, [accounts, activeId]);
 
   useEffect(() => {
     const hasLegacyAccounts = accounts.some(isLegacySigningAccount);
@@ -143,19 +374,6 @@ const WalletProvider = ({ children }) => {
     localStorage.setItem(LS_ACCOUNTS, JSON.stringify(accounts));
   }, [accounts]);
 
-  useEffect(() => {
-    if (storageLoadFailed.current) {
-      console.warn("Account persistence blocked due to storage loading failure");
-      return;
-    }
-    
-    if (accounts.some(isLegacySigningAccount)) {
-      return;
-    }
-
-    localStorage.setItem(LS_ACCOUNTS, JSON.stringify(accounts));
-  }, [accounts]);
-
   const activeAccount = useMemo(() => {
     return accounts.find((a) => a.id === activeId) || null;
   }, [accounts, activeId]);
@@ -199,6 +417,7 @@ const WalletProvider = ({ children }) => {
   };
 
   const selectAccount = (id) => {
+    console.log("selectAccount received:", id);
     setActiveId(id);
   }
     
@@ -209,94 +428,42 @@ const WalletProvider = ({ children }) => {
   };
 
   const exportAccounts = () => {
-    if (accounts.some(isLegacySigningAccount)) {
-      throw new Error("Cannot export wallets while legacy seed migration is pending");
+    if (storageLoadFailed.current) {
+      throw new Error("Cannot export: saved account storage failed to load");
     }
 
-    const data = JSON.stringify(accounts, null, 2);
-    const blob = new Blob([data], { type: "application/json"});
+    const backup = buildBackup(accounts, encryptionKey, encryptionSalt);
+    const data = JSON.stringify(backup, null, 2);
+    const blob = new Blob([data], { type: "application/json" });
     const url = URL.createObjectURL(blob);
 
     const link = document.createElement("a");
     link.href = url;
-    link.download = "xrpl-wallet-backup.json";
+    link.download = "xrpl-wallet-backup-v1.json";
     link.click();
 
-    URL.revokeObjectURL(url);
-  }
+    // Give the browser time to begin the download.
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
 
-  const importAccounts = async(accountsToImport) => {
-    if (!Array.isArray(accountsToImport)) {
-      throw new Error("Invalid account import");
+  const importAccounts = async (backup, backupPassword) => {
+    if (storageLoadFailed.current) {
+      throw new Error("Cannot import: saved account storage failed to load");
     }
 
-    const securedAccounts = await Promise.all(
-      accountsToImport.map(async(account) => {
-        if (!account || typeof account !== "object") {
-          throw new Error("Invalid account record");
-        }
-
-        if (typeof account.address !== "string" || !account.address.trim()) {
-          throw new Error("Imported account is missing a valid address");
-        }
-
-        if (typeof account.label !== "string" || !account.label.trim()) {
-          throw new Error("Imported account must have a valid label");
-        }
-
-        if (!xrpl.isValidClassicAddress(account.address)) {
-          throw new Error("Imported account has an invalid XRPL address");
-        }
-
-        if (account.seed && account.encryptedSeed) {
-          throw new Error("Acount contains both seed formats - verification required");
-        }
-
-        if (account.seed) {
-          if (!encryptionKey) {
-            throw new Error("Unlock wallet before importing signing accounts");
-          }
-
-          const wallet = xrpl.Wallet.fromSeed(account.seed);
-          if (wallet.classicAddress !== account.address) {
-            throw new Error("Imported seed does not match the account address");
-          }
-          return encryptLegacyAccount(account, encryptionKey);
-        }
-
-        if (account.encryptedSeed) {
-          if (!encryptionKey) {
-            throw new Error("unlock wallet before importing encrypted accounts");
-          }
-
-          const decryptedSeed =  await decryptSeed(account.encryptedSeed, encryptionKey);
-
-          const wallet = xrpl.Wallet.fromSeed(decryptedSeed);
-
-          if (wallet.classicAddress !== account.address) {
-            throw new Error("Encrypted seed does not match account address");
-          }
-        }
-       
-        return account;
-      })
+    const securedAccounts = await prepareImportedAccounts(
+      backup,
+      backupPassword,
+      encryptionKey
     );
 
-    setAccounts((currentAccounts) => {
-      const existingAddresses = new Set(
-        currentAccounts.map((account) => account.address)
-      );
-      
-      const newAccounts = securedAccounts.filter((account) => {
-        if (existingAddresses.has(account.address)) {
-          return false;
-        }
-        
-        existingAddresses.add(account.address);
-        return true;
-      });
-      return [...currentAccounts, ...newAccounts];
-    });
+    if (currentKey.current !== encryptionKey) {
+      throw new Error("Wallet locked or changed during import - try again");
+    }
+
+    setAccounts((currentAccounts) =>
+      mergeImportedAccounts(currentAccounts, securedAccounts)
+    );
   };
 
   return (

@@ -1,5 +1,5 @@
 import { createContext, useContext, useState, useEffect } from 'react';
-import { bytesToBase64, base64ToBytes, encryptSeed, decryptSeed } from '../utils/crypto.js';
+import { bytesToBase64, base64ToBytes, deriveEncryptionKey } from '../utils/crypto.js';
 
 const LockContext = createContext(null);
 
@@ -38,36 +38,6 @@ const derivePasswordHash = async(password, salt) => {
   return bytesToBase64(new Uint8Array(derivedBits));
 }
 
-const deriveEncryptionKey = async(password, salt) => {
-  const encoder = new TextEncoder();
-  
-  const keyMaterial = await crypto.subtle.importKey(
-    "raw",
-    encoder.encode(password),
-    "PBKDF2",
-    false,
-    ["deriveKey"]
-  );
-
-  const encryptionKey = await crypto.subtle.deriveKey(
-    {
-      name: "PBKDF2",
-      salt,
-      iterations: 250_000,
-      hash: "SHA-256"
-    },
-    keyMaterial,
-    {
-      name: "AES-GCM",
-      length: 256
-    },
-    false,
-    ["encrypt", "decrypt"]
-  );
-
-  return encryptionKey;
-}
-
 const LockProvider = ({ children }) => {
   const [isLocked, setIsLocked] = useState(
     localStorage.getItem(STORAGE_KEYS.hasPassword) === "true"
@@ -77,6 +47,7 @@ const LockProvider = ({ children }) => {
   );
 
   const [encryptionKey,setEncryptionKey] = useState(null);
+  const [encryptionSalt, setEncryptionSalt] = useState(null);
   
 // const testSeedEncryption = async() => {
 //   if (!encryptionKey) {
@@ -101,6 +72,7 @@ const LockProvider = ({ children }) => {
 
   const lockWallet = () => {
     setEncryptionKey(null);
+    setEncryptionSalt(null);
     setIsLocked(true);
   };
 
@@ -119,6 +91,7 @@ const LockProvider = ({ children }) => {
 
     const key = await deriveEncryptionKey(password,salt);
 
+    setEncryptionSalt(storedSalt);
     setEncryptionKey(key);
     setIsLocked(false);
 
@@ -140,6 +113,7 @@ const LockProvider = ({ children }) => {
     localStorage.setItem(STORAGE_KEYS.passwordHash, passwordHash);
     localStorage.setItem(STORAGE_KEYS.encryptionSalt, bytesToBase64(encryptionSalt))
 
+    setEncryptionSalt(bytesToBase64(encryptionSalt));
     setEncryptionKey(key);
     console.log("Encryption key created is:", !!key);
     setHasPassword(true);
@@ -214,7 +188,8 @@ const LockProvider = ({ children }) => {
         verifyPassword,
         lockWallet,
         unlockWallet,
-        encryptionKey
+        encryptionKey,
+        encryptionSalt
       }}
     >
       {children}
