@@ -1,4 +1,4 @@
-import { createContext, useContext, useState, useEffect } from 'react';
+import { createContext, useContext, useState, useEffect, useRef, useCallback } from 'react';
 import { bytesToBase64, base64ToBytes, deriveEncryptionKey } from '../utils/crypto.js';
 
 const LockContext = createContext(null);
@@ -38,86 +38,113 @@ const derivePasswordHash = async(password, salt) => {
   return bytesToBase64(new Uint8Array(derivedBits));
 }
 
+// Refuse to silently replace even incomplete existing password metadata.
+const hasStoredCredentials = () =>
+  localStorage.getItem(STORAGE_KEYS.hasPassword) === "true" ||
+  [STORAGE_KEYS.passwordSalt, STORAGE_KEYS.passwordHash, STORAGE_KEYS.encryptionSalt]
+    .some((key) => localStorage.getItem(key) !== null);
+
 const LockProvider = ({ children }) => {
-  const [isLocked, setIsLocked] = useState(
-    localStorage.getItem(STORAGE_KEYS.hasPassword) === "true"
-  );
-  const [hasPassword, setHasPassword] = useState(
-    localStorage.getItem(STORAGE_KEYS.hasPassword) === "true"
-  );
-
-  const [encryptionKey,setEncryptionKey] = useState(null);
+  const [isLocked, setIsLocked] = useState(hasStoredCredentials);
+  const [hasPassword, setHasPassword] = useState(hasStoredCredentials);
+  const [encryptionKey, setEncryptionKey] = useState(null);
   const [encryptionSalt, setEncryptionSalt] = useState(null);
-  
-// const testSeedEncryption = async() => {
-//   if (!encryptionKey) {
-//     console.log("No encryption key available");
-//     return;
-//   }
+  const liveKey = useRef(null);
+  const authAttempt = useRef(0);
+  const creatingPassword = useRef(false);
 
-//   const testSeed = "AdmiralThongclapper123TestSeed";
+  const isKeyCurrent = useCallback((key) =>
+    Boolean(key && liveKey.current === key), []);
 
-//   const encrypted = await encryptSeed(
-//     testSeed,
-//     encryptionKey
-//   );
-
-//   const decrypted = await decryptSeed(
-//     encrypted,
-//     encryptionKey
-//   );
-
-//   console.log("Encryption test passed:", decrypted === testSeed);
-// }
-
-  const lockWallet = () => {
+  const lockWallet = useCallback(() => {
+    // Invalidate pending unlocks and in-flight consumers immediately,
+    // before React renders the locked screen.
+    authAttempt.current += 1;
+    liveKey.current = null;
     setEncryptionKey(null);
     setEncryptionSalt(null);
-    setIsLocked(true);
+    setIsLocked(hasStoredCredentials());
+  }, []);
+
+  const unlockWallet = async (password) => {
+    const attempt = ++authAttempt.current;
+    try {
+      if (!(await verifyPassword(password))) return false;
+
+      const storedSalt = localStorage.getItem(STORAGE_KEYS.encryptionSalt);
+      if (!storedSalt) return false;
+      const salt = base64ToBytes(storedSalt);
+      if (salt.length !== 16) return false;
+
+      const key = await deriveEncryptionKey(password, salt);
+      if (attempt !== authAttempt.current) return false;
+
+      liveKey.current = key;
+      setEncryptionSalt(storedSalt);
+      setEncryptionKey(key);
+      setHasPassword(true);
+      setIsLocked(false);
+      return true;
+    } catch {
+      return false;
+    }
   };
 
-  const unlockWallet = async(password) => {
-    const isValid = await verifyPassword(password);
-
-    if (!isValid) return false;
-
-    const storedSalt = localStorage.getItem(
-      STORAGE_KEYS.encryptionSalt
-    );
-
-    if (!storedSalt) return false;
-
-    const salt = base64ToBytes(storedSalt);
-
-    const key = await deriveEncryptionKey(password,salt);
-
-    setEncryptionSalt(storedSalt);
-    setEncryptionKey(key);
-    setIsLocked(false);
-
-    return true;
-  };
-
-  const createPassword = async(password) => {
-    if (password.length < 8) {
+  const createPassword = async (password) => {
+    if (typeof password !== "string" || password.length < 8) {
       throw new Error("Password must have at least 8 characters");
     }
+    if (creatingPassword.current || hasStoredCredentials()) {
+      throw new Error("Password already configured. Unlock your existing wallet.");
+    }
 
-    const salt = crypto.getRandomValues(new Uint8Array(16));
-    const passwordHash = await derivePasswordHash(password, salt);
-    const encryptionSalt = crypto.getRandomValues(new Uint8Array(16));
-    const key = await deriveEncryptionKey(password,encryptionSalt);
+    creatingPassword.current = true;
+    const attempt = ++authAttempt.current;
+    try {
+      const salt = crypto.getRandomValues(new Uint8Array(16));
+      const passwordHash = await derivePasswordHash(password, salt);
+      const newSalt = crypto.getRandomValues(new Uint8Array(16));
+      const encodedSalt = bytesToBase64(newSalt);
+      const key = await deriveEncryptionKey(password, newSalt);
 
-    localStorage.setItem(STORAGE_KEYS.hasPassword, "true");
-    localStorage.setItem(STORAGE_KEYS.passwordSalt, bytesToBase64(salt));
-    localStorage.setItem(STORAGE_KEYS.passwordHash, passwordHash);
-    localStorage.setItem(STORAGE_KEYS.encryptionSalt, bytesToBase64(encryptionSalt))
+      if (attempt !== authAttempt.current || hasStoredCredentials()) {
+        throw new Error("Wallet setup changed. Please refresh and try again.");
+      }
 
-    setEncryptionSalt(bytesToBase64(encryptionSalt));
-    setEncryptionKey(key);
-    console.log("Encryption key created is:", !!key);
-    setHasPassword(true);
-    setIsLocked(false);
+      // Publish the setup flag last. Never replace saved credentials.
+      const updates = [
+        [STORAGE_KEYS.passwordSalt, bytesToBase64(salt)],
+        [STORAGE_KEYS.passwordHash, passwordHash],
+        [STORAGE_KEYS.encryptionSalt, encodedSalt],
+        [STORAGE_KEYS.hasPassword, "true"]
+      ];
+      const written = [];
+      try {
+        for (const [name, value] of updates) {
+          const previous = localStorage.getItem(name);
+          localStorage.setItem(name, value);
+          written.push([name, value, previous]);
+        }
+      } catch {
+        // Roll back only values written by this failed setup attempt.
+        for (const [name, value, previous] of written.reverse()) {
+          try {
+            if (localStorage.getItem(name) !== value) continue;
+            if (previous === null) localStorage.removeItem(name);
+            else localStorage.setItem(name, previous);
+          } catch { /* preserve the original setup error */ }
+        }
+        throw new Error("Could not save password setup. Check browser storage.");
+      }
+
+      liveKey.current = key;
+      setEncryptionSalt(encodedSalt);
+      setEncryptionKey(key);
+      setHasPassword(true);
+      setIsLocked(false);
+    } finally {
+      creatingPassword.current = false;
+    }
   };
 
   const verifyPassword = async(password) => {
@@ -133,19 +160,6 @@ const LockProvider = ({ children }) => {
 
     return passwordHash === storedHash;
   };
-
-  // const testEncryptionRoundTrip = async() => {
-  //   const password = "AdmiralThongclapper123TestSeed";
-  //   const testSecret = "test-secret";
-  //   const salt = crypto.getRandomValues(new Uint8Array(16));
-  //   const key = await deriveEncryptionKey(password, salt);
-  //   const encrypted = await encryptSeed(testSecret,key);
-  //   const decrypted = await decryptSeed(encrypted,key);
-
-  //   console.log("Original:", testSecret);
-  //   console.log("Encrypted:", encrypted);
-  //   console.log("Decrypted:", decrypted);
-  // }
 
   useEffect(() => {
     if (!hasPassword || isLocked) {
@@ -177,7 +191,18 @@ const LockProvider = ({ children }) => {
       window.removeEventListener("click", resetTimer);
       window.removeEventListener("touchstart", resetTimer);
     };
-  }, [hasPassword, isLocked]);
+  }, [hasPassword, isLocked, lockWallet]);
+
+  useEffect(() => {
+    const handleStorage = (event) => {
+      if (event.key === null || Object.values(STORAGE_KEYS).includes(event.key)) {
+        lockWallet();
+        setHasPassword(hasStoredCredentials());
+      }
+    };
+    window.addEventListener("storage", handleStorage);
+    return () => window.removeEventListener("storage", handleStorage);
+  }, [lockWallet]);
 
   return (
     <LockContext.Provider
@@ -189,7 +214,8 @@ const LockProvider = ({ children }) => {
         lockWallet,
         unlockWallet,
         encryptionKey,
-        encryptionSalt
+        encryptionSalt,
+        isKeyCurrent
       }}
     >
       {children}

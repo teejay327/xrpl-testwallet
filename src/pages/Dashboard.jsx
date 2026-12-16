@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, useRef } from "react";
 import Card, { CardHeader, CardTitle, CardContent, CardFooter } from "../components/ui/Card.jsx";
 import Button from "../components/ui/Button.jsx";
 import Label from "../components/ui/Label.jsx";
@@ -7,6 +7,7 @@ import { getBalance } from "../xrpl/client.js";
 import { useWallet } from "../context/WalletContext.jsx";
 import { useLock } from "../context/LockContext.jsx";
 import { decryptSeed } from "../utils/crypto.js";
+import { isValidClassicAddress } from "xrpl";
 import sendXrp from "../xrpl/sendXrp.js";
 import getTransactions from "../xrpl/history.js";
 import normaliseTransaction from "../lib/normaliseTransaction.js";
@@ -14,9 +15,15 @@ import timeAgo from "../lib/timeAgo.js";
 
 const short = s => (s ? `${s.slice(0, 6)}...${s.slice(-6)}` : "");
 
-const Dashboard = () => {
+const DashboardContent = () => {
   const { activeAccount, accounts } = useWallet();
-  const { encryptionKey } = useLock();
+  const { encryptionKey, isKeyCurrent } = useLock();
+  const mounted = useRef(false);
+  const sendInProgress = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
 
   const [balance,setBalance] = useState(null);
   const [loading,setLoading] = useState(false);
@@ -36,143 +43,128 @@ const Dashboard = () => {
   const [isFading, setIsFading] = useState(false);
   const [lastUpdated, setLastUpdated] = useState(null);
 
-  const isValidXrplAddress = addr => /^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(addr.trim());
+  const canStillSign = () => mounted.current && isKeyCurrent(encryptionKey);
 
   const refresh = async () => {
-    if (!activeAccount?.address) return;
-      try {
-        setErr("");
-        setLoading(true);
-        const balance = await getBalance(activeAccount.address);
-        setBalance(balance);
+    if (!activeAccount?.address || !mounted.current) return;
+    try {
+      setErr("");
+      setLoading(true);
+      const nextBalance = await getBalance(activeAccount.address);
+      if (mounted.current) {
+        setBalance(nextBalance);
         setLastUpdated(new Date());
-      } catch (e) {
-        setErr(e?.message ?? String(e));
-        setBalance(null);
-      } finally {
-        setLoading(false);
       }
-  }
+    } catch {
+      if (mounted.current) {
+        setErr("Unable to refresh balance. Please try again.");
+        setBalance(null);
+      }
+    } finally {
+      if (mounted.current) setLoading(false);
+    }
+  };
 
-  const handleSend = async() => {
-    console.log("Sending XRP...");
-    if (!activeAccount?.seed && !activeAccount?.encryptedSeed) {
+  const loadTxs = async () => {
+    if (!activeAccount?.address || !mounted.current) return;
+    setLoadingTx(true);
+    try {
+      const data = await getTransactions(activeAccount.address);
+      if (mounted.current) setTxs(Array.isArray(data) ? data : []);
+    } catch {
+      if (mounted.current) setErr("Unable to refresh transaction history. Please try again.");
+    } finally {
+      if (mounted.current) setLoadingTx(false);
+    }
+  };
+
+  const handleSend = async () => {
+    if (sendInProgress.current) return;
+    const reportError = (message) => {
       setTxType("error");
-      setTxMessage("This account cannot sign transactions");
+      setTxMessage(message);
       setTxHash("");
+    };
+
+    if (!canStillSign()) {
+      reportError("Unlock the wallet before sending");
+      return;
+    }
+    if (!activeAccount?.encryptedSeed || activeAccount.seed) {
+      reportError("This account cannot sign yet. Watch-only accounts cannot send; legacy accounts must finish migration.");
       return;
     }
 
     const trimmedDestination = destination.trim();
-    const numericAmount = Number(amount);
+    const trimmedAmount = amount.trim();
 
-    if (!amount.trim()) {
-      setTxType("error");
-      setTxMessage("Please enter an amount");
-      setTxHash("");
+    if (!trimmedAmount || !/^(?:[0-9]+(?:\.[0-9]{1,6})?|\.[0-9]{1,6})$/.test(trimmedAmount) ||
+        !Number.isFinite(Number(trimmedAmount)) || Number(trimmedAmount) <= 0) {
+      reportError("Enter a positive XRP amount with up to six decimal places");
       return;
     }
-
-    if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
-      setTxType("error");
-      setTxMessage("Amount must be greater than zero");
-      setTxHash("");
-      return;
-    }
-
     if (trimmedDestination === activeAccount.address) {
-      setTxType("error");
-      setTxMessage("Cannot send XRP to the active account");
-      setTxHash("");
+      reportError("Cannot send XRP to the active account");
+      return;
+    }
+    if (!isValidClassicAddress(trimmedDestination)) {
+      reportError("Invalid XRPL address");
       return;
     }
 
-    if (!isValidXrplAddress(trimmedDestination)) {
-      setTxType("error");
-      setTxMessage("Invalid XRPL address");
-      setTxHash("");
-      return;
-    }
+    sendInProgress.current = true;
+    setSending(true);
+    setErr("");
+    setTxMessage("");
+    setTxHash("");
 
     try {
-      setSending(true);
-      setErr("");
-      setTxMessage("");
-      setTxHash("");
-
-      let seedForSigning = activeAccount.seed;
-
-      if (activeAccount.encryptedSeed) {
-        if (!encryptionKey) {
-          throw new Error("Wallet is locked = please unlock before sending");
-        }
-        seedForSigning = await decryptSeed(
-          activeAccount.encryptedSeed,
-          encryptionKey
-        );
+      let seedForSigning;
+      try {
+        seedForSigning = await decryptSeed(activeAccount.encryptedSeed, encryptionKey);
+      } catch {
+        throw new Error("Unable to decrypt signing seed. Check your wallet and backup.");
       }
+      if (!canStillSign()) throw new Error("Wallet locked or changed before signing");
 
       const hash = await sendXrp({
         seed: seedForSigning,
         destination: trimmedDestination,
-        amount: amount.trim()
+        amount: trimmedAmount.startsWith(".") ? "0" + trimmedAmount : trimmedAmount,
+        expectedAccount: activeAccount.address,
+        canSign: canStillSign
       });
 
+      if (!mounted.current) return;
       setTxType("success");
-      setTxMessage(`Sent ${amount} XRP successfully`);
-      setTxHash(hash || "");
-
-      await refresh();
-
-      const data = await getTransactions(activeAccount.address);
-      setTxs(data);
-      console.log("Transactions");
-      console.log(data);
-
+      setTxMessage(`Sent ${trimmedAmount} XRP successfully`);
+      setTxHash(hash);
       setDestination("");
       setAmount("");
 
+      // A failed read must never change a confirmed payment into a failed send.
+      await Promise.all([refresh(), loadTxs()]);
     } catch (err) {
-      setTxType("error");
-      setTxMessage(err?.message || "Transaction failed");
-      setTxHash("");
+      if (mounted.current) reportError(err?.message || "Transaction failed");
     } finally {
-      setSending(false);
+      sendInProgress.current = false;
+      if (mounted.current) setSending(false);
     }
-  }
+  };
 
   useEffect(() => {
     if (!activeAccount?.address) return;
-    // refresh balance for new active account
     refresh();
-
-    const loadTxs = async() => {
-      setLoadingTx(true);
-
-      try {
-        const data = await getTransactions(activeAccount.address);
-        setTxs(data);
-      } catch(err) {
-        console.error("TX LOAD ERROR:", err);
-      } finally {
-        setLoadingTx(false);
-      }
-    };
-
-  loadTxs();
-
-  const timer = setInterval(() => {
-    refresh();
-  },30000);
-  return () => clearInterval(timer);
-
-  // eslint-disable-next-line react-hooks/exhaustive-dep
+    loadTxs();
+    const timer = setInterval(refresh, 30000);
+    return () => clearInterval(timer);
   }, [activeAccount?.address]);
 
   useEffect(() => {
     if (!txMessage) return;
 
     setIsFading(false);
+    if (txType === "error") return;
 
     const fadeTimer = setTimeout(() => {
       setIsFading(true);
@@ -188,7 +180,7 @@ const Dashboard = () => {
       clearTimeout(fadeTimer);
       clearTimeout(clearTimer);
     } 
-  }, [txMessage]);
+  }, [txMessage, txType]);
 
   useEffect(() => {
     if (txType === "error" && txMessage) {
@@ -255,13 +247,13 @@ const Dashboard = () => {
 
                   <span
                     className={
-                      activeAccount?.seed || activeAccount?.encryptedSeed
+                      activeAccount?.encryptedSeed && !activeAccount?.seed
                         ? "rounded-full bg-emerald-500/10 px-2 py-0.5 text-[10px] text-emerald-300 ring-1 ring-emerald-500/30"
                         : "rounded-full bg-amber-500/10 px-2 py-0.5 text-[10px] text-amber-300 ring-1 ring-amber-500/30"
                     }
                   >
-                    {activeAccount?.seed || activeAccount?.encryptedSeed 
-                      ? "Can send" : "Watch only"}
+                    {activeAccount?.seed ? "Migration pending" :
+                      activeAccount?.encryptedSeed ? "Can send" : "Watch only"}
                   </span>
                 </div>
 
@@ -320,11 +312,15 @@ const Dashboard = () => {
                 </div>
 
                 <Button onClick={handleSend} 
-                  disabled={sending ||
-                    !(activeAccount?.seed || activeAccount?.encryptedSeed)
+                  disabled={sending || !encryptionKey ||
+                    !activeAccount?.encryptedSeed || Boolean(activeAccount?.seed)
                 }>
                   {!(activeAccount?.seed || activeAccount?.encryptedSeed)
                     ? "Watch-only account" 
+                    : activeAccount?.seed || !activeAccount?.encryptedSeed
+                    ? "Waiting for seed migration"
+                    : !encryptionKey
+                    ? "Unlock wallet"
                     : sending 
                     ? "Sending ..." 
                     : "Send XRP"}
@@ -384,7 +380,7 @@ const Dashboard = () => {
                   </div>
 
                   <div className="flex justify-between border-t border-slate-800 pt-1">
-                    <span className="text-slate-300">Net amount for this wallet</span>
+                    <span className="text-slate-300">Net amount (recent transactions)</span>
                     <span className={netAmount >= 0 ? "text-emerald-400" : "text-sky-400"}>
                       {netAmount.toFixed(2)} XRP
                     </span>
@@ -524,6 +520,13 @@ const Dashboard = () => {
       </Card>
     </div>
   )
+};
+
+// Reset wallet-specific state on account change so old requests cannot
+// populate another wallet's balance, history, or send form.
+const Dashboard = () => {
+  const { activeAccount } = useWallet();
+  return <DashboardContent key={activeAccount?.id || "no-active-account"} />;
 };
 
 export default Dashboard;

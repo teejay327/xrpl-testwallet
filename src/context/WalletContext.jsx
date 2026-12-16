@@ -15,10 +15,18 @@ const encryptLegacyAccount = async(account, encryptionKey) => {
     throw new Error("Account contains both seed formats - manual verification required");
   }
 
-  const encryptedSeed = await encryptSeed(account.seed, encryptionKey);
-  const { seed, ...accountWithoutSeed } = account;
+  let wallet;
+  try {
+    wallet = xrpl.Wallet.fromSeed(account.seed);
+  } catch {
+    throw new Error("Invalid legacy signing seed");
+  }
+  if (wallet.classicAddress !== account.address) {
+    throw new Error("Legacy seed does not match its wallet address");
+  }
 
-    return { ...accountWithoutSeed, encryptedSeed};
+  const encryptedSeed = await encryptSeed(account.seed, encryptionKey);
+  return { id: account.id, label: account.label, address: account.address, encryptedSeed };
 }
 
 const accountsUnchanged = (originalAccounts, currentAccounts) => {
@@ -247,58 +255,84 @@ const LS_ACCOUNTS = "xrpl_accounts_v1";
 const LS_ACTIVE = "xrpl_active_account_v1";
 
 const WalletProvider = ({ children }) => {
-  const { encryptionKey, encryptionSalt } = useLock();
-  const currentKey = useRef(encryptionKey);
-
-  useEffect(() => {
-    currentKey.current = encryptionKey;
-    return () => { currentKey.current = null; };
-  }, [encryptionKey]);
-  const [migrationPending, setMigrationPending] = useState(false);
-
+  const { encryptionKey, encryptionSalt, isKeyCurrent } = useLock();
   const storageLoadFailed = useRef(false);
+  const storageSnapshot = useRef(null);
 
   const [accounts, setAccounts] = useState(() => {
     try {
-      const stored = JSON.parse(localStorage.getItem(LS_ACCOUNTS) || "[]");
-      
-      if (!Array.isArray(stored)) {
+      const raw = localStorage.getItem(LS_ACCOUNTS);
+      storageSnapshot.current = raw;
+      const stored = JSON.parse(raw || "[]");
+
+      if (!Array.isArray(stored) || stored.some((account) =>
+        !account || typeof account !== "object" ||
+        typeof account.id !== "string" || !account.id ||
+        typeof account.label !== "string" ||
+        typeof account.address !== "string" ||
+        !xrpl.isValidClassicAddress(account.address)
+      )) {
         throw new Error("Invalid stored account structure");
       }
 
       return stored;
-
     } catch {
       storageLoadFailed.current = true;
-      console.error("Error: Failed to load storage account structure");
       return [];
     }
   });
 
+  const [storageError, setStorageError] = useState(() =>
+    storageLoadFailed.current
+      ? "Saved account storage could not be loaded. No data has been overwritten. Keep your backups."
+      : ""
+  );
   const accountsRef = useRef(accounts);
-  useEffect(() => {
-    accountsRef.current = accounts;
-  },[accounts]);
 
-  const [activeId, setActiveId ] = useState(() => {
-    const savedActiveId = localStorage.getItem(LS_ACTIVE);
-
-    if (savedActiveId) {
-      return savedActiveId
-    }
-
+  const [activeId, setActiveId] = useState(() => {
     try {
-      const savedAccounts = JSON.parse(
-        localStorage.getItem(LS_ACCOUNTS) || "[]"
-      );
-
-      return Array.isArray(savedAccounts) 
-        ? savedAccounts[0]?.id || null 
-        : null;
+      const savedId = localStorage.getItem(LS_ACTIVE);
+      return accounts.some((account) => account.id === savedId)
+        ? savedId
+        : accounts[0]?.id || null;
     } catch {
-      return null;
+      return accounts[0]?.id || null;
     }
   });
+
+  const requireCurrentStorage = () => {
+    if (storageLoadFailed.current) {
+      throw new Error("Saved account storage failed to load. No changes were made.");
+    }
+    if (localStorage.getItem(LS_ACCOUNTS) !== storageSnapshot.current) {
+      throw new Error("Wallet storage changed in another tab. Refresh before making changes.");
+    }
+  };
+
+  // Save first, then update the UI. Never overwrite malformed/stale storage
+  // or persist an account list containing a legacy plaintext seed.
+  const commitAccounts = (next) => {
+    requireCurrentStorage();
+    if (!isKeyCurrent(encryptionKey)) {
+      throw new Error("Wallet locked or changed. Please unlock and try again.");
+    }
+    if (next.some(isLegacySigningAccount)) {
+      throw new Error("Wait for legacy seed migration before changing accounts");
+    }
+    if (next === accountsRef.current) return;
+
+    const serialized = JSON.stringify(next);
+    try {
+      localStorage.setItem(LS_ACCOUNTS, serialized);
+    } catch {
+      throw new Error("Could not save accounts to browser storage. No changes were applied.");
+    }
+
+    storageSnapshot.current = serialized;
+    accountsRef.current = next;
+    setAccounts(next);
+    setStorageError("");
+  };
 
   useEffect(() => {
     if (storageLoadFailed.current) return;
@@ -308,131 +342,98 @@ const WalletProvider = ({ children }) => {
       : accounts[0]?.id || null;
 
     if (validId !== activeId) setActiveId(validId);
-
-    if (validId) {
-      localStorage.setItem(LS_ACTIVE, validId);
-    } else {
-      localStorage.removeItem(LS_ACTIVE);
+    try {
+      requireCurrentStorage();
+      if (validId) localStorage.setItem(LS_ACTIVE, validId);
+      else localStorage.removeItem(LS_ACTIVE);
+    } catch {
+      // Account data remains untouched if the active selection cannot be saved.
+      setStorageError("Wallet storage could not be updated. Refresh before making changes.");
     }
   }, [accounts, activeId]);
 
   useEffect(() => {
-    const hasLegacyAccounts = accounts.some(isLegacySigningAccount);
-    setMigrationPending(hasLegacyAccounts);
-  }, [accounts]);
-
-  useEffect(() => {
-    if (!migrationPending || !encryptionKey) return;
+    if (storageLoadFailed.current || !isKeyCurrent(encryptionKey) ||
+        !accounts.some(isLegacySigningAccount)) return;
 
     let cancelled = false;
+    const originalAccounts = accountsRef.current;
 
-    const migrate = async() => {
-      const originalAccounts = accountsRef.current;
-
+    const migrate = async () => {
       try {
-        const migratedAccounts = await Promise.all(
-          originalAccounts.map((account) => {
-            return encryptLegacyAccount(account, encryptionKey)
-          })
+        const migrated = await Promise.all(
+          originalAccounts.map((account) => encryptLegacyAccount(account, encryptionKey))
         );
-
-        if (cancelled) return;
-
-        setAccounts((currentAccounts) => {
-          if (!accountsUnchanged(originalAccounts, currentAccounts)) {
-            console.warn("Accounts changed during migration - skipping stale result");
-            return currentAccounts;
-          }
-
-          return migratedAccounts;
-        });
-      } catch(error) {
+        if (cancelled || !isKeyCurrent(encryptionKey)) return;
+        if (!accountsUnchanged(originalAccounts, accountsRef.current)) return;
+        commitAccounts(migrated);
+      } catch {
         if (!cancelled) {
-          console.error("Legacy account migration failed", error);
+          setStorageError("Legacy seed migration failed. Original storage has been preserved.");
         }
       }
     };
-
     migrate();
+    return () => { cancelled = true; };
+  }, [accounts, encryptionKey]);
 
-    return() => {
-      cancelled  = true;
-    }; 
-  }, [migrationPending, encryptionKey, accounts]);
+  const activeAccount = useMemo(() =>
+    accounts.find((account) => account.id === activeId) || null,
+  [accounts, activeId]);
 
-  // Persist
-  useEffect(() => {
-    if (storageLoadFailed.current) {
-      console.warn("Account persistence blocked due to storage loading failure");
-      return;
+  const addAccount = async (account) => {
+    requireCurrentStorage();
+    if (!isKeyCurrent(encryptionKey)) {
+      throw new Error("Create or unlock your wallet before adding accounts");
+    }
+    if (accountsRef.current.some(isLegacySigningAccount)) {
+      throw new Error("Wait for legacy seed migration before adding accounts");
     }
 
-    if (accounts.some(isLegacySigningAccount)) {
-      return;
+    const [secured] = await prepareImportedAccounts([account], "", encryptionKey);
+    if (!isKeyCurrent(encryptionKey)) {
+      throw new Error("Wallet locked during account creation. Please try again.");
     }
+    requireCurrentStorage();
 
-    localStorage.setItem(LS_ACCOUNTS, JSON.stringify(accounts));
-  }, [accounts]);
-
-  const activeAccount = useMemo(() => {
-    return accounts.find((a) => a.id === activeId) || null;
-  }, [accounts, activeId]);
-
-  const addAccount = async(account) => {
-    let accountToStore = account;
-
-    if (account.seed) {
-      if (!encryptionKey) {
-        throw new Error("Wallet must be unlocked before storing a signing account");
+    const existing = accountsRef.current.find((item) => item.address === secured.address);
+    if (existing) {
+      // Importing a verified seed for a watch-only address upgrades that
+      // existing record rather than creating a duplicate account.
+      if (secured.encryptedSeed && !existing.encryptedSeed) {
+        commitAccounts(accountsRef.current.map((item) =>
+          item.id === existing.id
+            ? { ...item, encryptedSeed: secured.encryptedSeed }
+            : item
+        ));
       }
-        
-      const encryptedSeed = await encryptSeed(
-          account.seed,
-          encryptionKey
-        );
-
-      const { seed, ...accountWithoutSeed } = account;
-        
-      accountToStore = {
-          ...accountWithoutSeed,
-          encryptedSeed
-       };
+      setActiveId(existing.id);
+      return;
     }
-      
-    setAccounts((prev) => {
-      return [accountToStore, ...prev];
-    });
-
-    setActiveId(accountToStore.id); 
+    commitAccounts([secured, ...accountsRef.current]);
+    setActiveId(secured.id);
   };
 
   const removeAccount = (id) => {
-    setAccounts((prev) => {
-      const next = prev.filter((a) => a.id !== id);
-      if (id === activeId) {
-        setActiveId(next[0]?.id || null);
-      }
-      return next;
-    });
+    commitAccounts(accountsRef.current.filter((account) => account.id !== id));
   };
 
   const selectAccount = (id) => {
-    console.log("selectAccount received:", id);
-    setActiveId(id);
-  }
-    
-  const renameAccount = (id,newLabel) => {
-    setAccounts((prev) =>
-      prev.map((account) => account.id === id ? { ...account, label: newLabel } : account )
-    )
+    if (accountsRef.current.some((account) => account.id === id)) setActiveId(id);
+  };
+
+  const renameAccount = (id, newLabel) => {
+    commitAccounts(accountsRef.current.map((account) =>
+      account.id === id ? { ...account, label: newLabel } : account
+    ));
   };
 
   const exportAccounts = () => {
-    if (storageLoadFailed.current) {
-      throw new Error("Cannot export: saved account storage failed to load");
+    requireCurrentStorage();
+    if (!isKeyCurrent(encryptionKey)) {
+      throw new Error("Unlock the wallet before exporting");
     }
-
-    const backup = buildBackup(accounts, encryptionKey, encryptionSalt);
+    const backup = buildBackup(accountsRef.current, encryptionKey, encryptionSalt);
     const data = JSON.stringify(backup, null, 2);
     const blob = new Blob([data], { type: "application/json" });
     const url = URL.createObjectURL(blob);
@@ -447,8 +448,9 @@ const WalletProvider = ({ children }) => {
   };
 
   const importAccounts = async (backup, backupPassword) => {
-    if (storageLoadFailed.current) {
-      throw new Error("Cannot import: saved account storage failed to load");
+    requireCurrentStorage();
+    if (!isKeyCurrent(encryptionKey)) {
+      throw new Error("Create or unlock your wallet before importing");
     }
 
     const securedAccounts = await prepareImportedAccounts(
@@ -457,18 +459,16 @@ const WalletProvider = ({ children }) => {
       encryptionKey
     );
 
-    if (currentKey.current !== encryptionKey) {
+    if (!isKeyCurrent(encryptionKey)) {
       throw new Error("Wallet locked or changed during import - try again");
     }
 
-    setAccounts((currentAccounts) =>
-      mergeImportedAccounts(currentAccounts, securedAccounts)
-    );
+    commitAccounts(mergeImportedAccounts(accountsRef.current, securedAccounts));
   };
 
   return (
     <WalletContext.Provider
-      value={{ accounts, activeAccount, activeId, addAccount, removeAccount, selectAccount, renameAccount, exportAccounts, importAccounts }}
+      value={{ accounts, activeAccount, activeId, storageError, addAccount, removeAccount, selectAccount, renameAccount, exportAccounts, importAccounts }}
     >
       {children}
     </WalletContext.Provider>

@@ -1,4 +1,4 @@
-import { useMemo, useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef } from "react";
 import { useWallet } from "../context/WalletContext.jsx";
 import Card, { CardHeader, CardTitle, CardContent, CardFooter, CardDescription } from "../components/ui/Card.jsx";
 import Button from "../components/ui/Button.jsx";
@@ -13,7 +13,7 @@ import { decryptSeed } from "../utils/crypto.js";
 const short = (s) => (s ? `${s.slice(0,6)}...${s.slice(-6)}` : "");
 
 const Accounts = () => {
-const {accounts, activeId, selectAccount, addAccount, removeAccount, renameAccount, exportAccounts, importAccounts } = useWallet();
+const {accounts, activeId, storageError, selectAccount, addAccount, removeAccount, renameAccount, exportAccounts, importAccounts } = useWallet();
 const [label, setLabel] = useState("");
 const [address, setAddress] = useState("");
 const [seed,setSeed] = useState("");
@@ -35,7 +35,12 @@ const [backupError, setBackupError] = useState("");
 const canSign = (account) => Boolean(account.seed || account.encryptedSeed);
 
 const fileInputRef = useRef(null);
-const { hasPassword, encryptionKey } = useLock();
+const { hasPassword, encryptionKey, isKeyCurrent } = useLock();
+const revealRequest = useRef(0);
+const revealTimer = useRef(null);
+const accountBusyRef = useRef(false);
+const [accountBusy, setAccountBusy] = useState(false);
+const importBusyRef = useRef(false);
 
 const trimmedAddress = address.trim();
 const trimmedSeed = seed.trim();
@@ -52,70 +57,69 @@ const onClear = () => {
 }
 
 const addAccountWithLockCheck = async (account) => {
-  const isFirstAccount = accounts.length === 0 && !hasPassword;
-
-  if (isFirstAccount) {
-    console.log("First account detected - password setup required");
+  if (!hasPassword) {
     setPendingAccount(account);
     setShowPasswordSetup(true);
     return;
   }
 
+  if (!isKeyCurrent(encryptionKey)) {
+    throw new Error("Unlock the wallet before adding an account");
+  }
   await addAccount(account);
-}
+};
 
-const onAdd = () => {
-  const accountToAdd = {
+const submitAccount = async (createAccount) => {
+  if (accountBusyRef.current || pendingAccount || showPasswordSetup) return;
+  accountBusyRef.current = true;
+  setAccountBusy(true);
+  setError("");
+  try {
+    await addAccountWithLockCheck(createAccount());
+    onClear();
+  } catch (err) {
+    setError(err instanceof Error ? err.message : "Unable to add account");
+  } finally {
+    accountBusyRef.current = false;
+    setAccountBusy(false);
+  }
+};
+
+const onAdd = () => submitAccount(() => {
+  if (!isValidClassicAddress(trimmedAddress)) {
+    throw new Error("Invalid XRPL address");
+  }
+  return {
     id: crypto.randomUUID(),
     label: trimmedLabel || "Watch Account",
     address: trimmedAddress
   };
+});
 
-  if (!isValidClassicAddress(trimmedAddress)) {
-    setError("Invalid XRPL address - it must be at least 25 characters starting with r");
-    return;
-  }
-
-  setError("");
-
-  addAccountWithLockCheck(accountToAdd);
-  onClear();
-};
-
-const onGenerate = () => {  
+const onGenerate = () => submitAccount(() => {
   const wallet = Wallet.generate();
-  
-  const accountToAdd = {
+  return {
     id: crypto.randomUUID(),
     label: trimmedLabel || `Testnet Wallet ${accounts.length + 1}`,
     address: wallet.address,
     seed: wallet.seed
-  }
+  };
+});
 
-  addAccountWithLockCheck(accountToAdd);
-
-  onClear();
-}
-
-const onImport = () => {
+const onImport = () => submitAccount(() => {
+  let wallet;
   try {
-    const wallet = Wallet.fromSeed(trimmedSeed);
-
-    const accountToAdd = {
-      id: crypto.randomUUID(),
-      label: trimmedLabel || `Imported Wallet ${accounts.length + 1}`,
-      address: wallet.address,
-      seed: trimmedSeed
-    }
-
-    setError("");
-    addAccountWithLockCheck(accountToAdd);
-    onClear();
-  } catch(err) {
-    console.error("IMPORT ERROR", err);
-    setError("Invalid seed - unable to import wallet.");
+    wallet = Wallet.fromSeed(trimmedSeed);
+  } catch {
+    throw new Error("Invalid seed - unable to import wallet.");
   }
-}
+  return {
+    id: crypto.randomUUID(),
+    label: trimmedLabel || `Imported Wallet ${accounts.length + 1}`,
+    address: wallet.address,
+    seed: trimmedSeed
+  };
+});
 
   const onKeyDown = (e) => {
     if (e.key === "Enter") {
@@ -127,70 +131,59 @@ const onImport = () => {
     };
   };
 
-  const toggleReveal = async(account) => {
-    if (revealedId === account.id) {
-      setRevealedId(null);
-      setRevealedSeed("");
-      return;
-    }
-
-    let seedToReveal = "";
-
-    if (account.encryptedSeed) {
-      if (!encryptionKey) {
-        console.error("Encryption key is not available");
-        return;
-      }
-
-      seedToReveal = await decryptSeed(
-        account.encryptedSeed,
-        encryptionKey
-      );
-    } else if (account.seed) {
-      seedToReveal = account.seed;
-    } else {
-      return;
-    }
-
-    setRevealedSeed(seedToReveal);
-    setRevealedId(account.id);
-
-    setTimeout(() => {
-      setRevealedId(null);
-      setRevealedSeed("");
-    }, 10000);
+  const hideSeed = () => {
+    revealRequest.current += 1;
+    clearTimeout(revealTimer.current);
+    setRevealedId(null);
+    setRevealedSeed("");
   };
 
-  const copySeed = async(account) => {
-    try {
-      let seedToCopy = "";
-
-      if (account.encryptedSeed) {
-        if (!encryptionKey) {
-          console.error("Encryption key is not avaialble");
-          return;
-        }
-
-        seedToCopy = await decryptSeed(
-          account.encryptedSeed,
-          encryptionKey
-        );
-      } else if (account.seed) {
-        seedToCopy = account.seed;
-      } else {
-        return;
-      }
-      
-      await navigator.clipboard.writeText(seedToCopy);
-      setCopiedId(account.id);
-
-      setTimeout(() => {
-        setCopiedId(null);
-      }, 2000);
-    } catch(err) {
-      console.error("Copy failed:", err);
+  const readSigningSeed = async (account) => {
+    if (!isKeyCurrent(encryptionKey)) {
+      throw new Error("Unlock the wallet before accessing a seed");
     }
-  }
+    if (!account.encryptedSeed || account.seed) {
+      throw new Error("Wait for seed migration before accessing this seed");
+    }
+    const decrypted = await decryptSeed(account.encryptedSeed, encryptionKey);
+    if (!isKeyCurrent(encryptionKey)) {
+      throw new Error("Wallet locked before the seed could be accessed");
+    }
+    if (Wallet.fromSeed(decrypted).classicAddress !== account.address) {
+      throw new Error("Seed does not match this wallet");
+    }
+    return decrypted;
+  };
+
+  const toggleReveal = async (account) => {
+    const wasRevealed = revealedId === account.id;
+    hideSeed();
+    if (wasRevealed) return;
+    const request = revealRequest.current;
+    try {
+      const decrypted = await readSigningSeed(account);
+      if (request !== revealRequest.current || !isKeyCurrent(encryptionKey)) return;
+      setRevealedSeed(decrypted);
+      setRevealedId(account.id);
+      revealTimer.current = setTimeout(hideSeed, 10000);
+    } catch {
+      if (request === revealRequest.current) {
+        setError("Unable to reveal seed. Unlock the wallet and check the saved account.");
+      }
+    }
+  };
+
+  const copySeed = async (account) => {
+    try {
+      const decrypted = await readSigningSeed(account);
+      if (!isKeyCurrent(encryptionKey)) return;
+      await navigator.clipboard.writeText(decrypted);
+      setCopiedId(account.id);
+      setTimeout(() => setCopiedId(null), 2000);
+    } catch {
+      setError("Unable to copy seed. Unlock the wallet and check the saved account.");
+    }
+  };
 
   const copyAddress = async(address,id) => {
     try {
@@ -201,7 +194,7 @@ const onImport = () => {
         setCopiedAddressId(null);
       }, 2000);
     } catch(err) {
-      console.error("Copy address failed:", err);
+      setError("Unable to copy address.");
     }
   }
 
@@ -211,7 +204,11 @@ const onImport = () => {
     if (!newLabel) return;
     const trimmedLabel = newLabel.trim();
     if (!trimmedLabel) return;
-    renameAccount(account.id, trimmedLabel);
+    try {
+      renameAccount(account.id, trimmedLabel);
+    } catch (err) {
+      setError(err.message || "Unable to rename account");
+    }
   };
 
   const handleExport = () => {
@@ -226,6 +223,8 @@ const onImport = () => {
   };
 
   const finishImport = async (backup, password = "") => {
+    if (importBusyRef.current) return;
+    importBusyRef.current = true;
     setImportBusy(true);
     setBackupError("");
     setBackupNotice("");
@@ -238,6 +237,7 @@ const onImport = () => {
       setBackupError(error.message || "Import failed - no new accounts were added.");
     } finally {
       setBackupPassword("");
+      importBusyRef.current = false;
       setImportBusy(false);
     }
   };
@@ -252,7 +252,7 @@ const onImport = () => {
     setBackupError("");
     setBackupNotice("");
 
-    if (!encryptionKey) {
+    if (!isKeyCurrent(encryptionKey)) {
       setBackupError("Create or unlock your wallet before importing a backup.");
       return;
     }
@@ -264,6 +264,8 @@ const onImport = () => {
       setBackupError("Import failed - selected file is not valid JSON.");
       return;
     }
+
+    if (!isKeyCurrent(encryptionKey)) return;
 
     if (!Array.isArray(backup)) {
       if (
@@ -284,72 +286,65 @@ const onImport = () => {
     await finishImport(backup);
   };
 
-  // Clear the password prompt if the wallet locks.
+  // Clear sensitive component state and invalidate pending reveal operations.
   useEffect(() => {
     if (!encryptionKey) {
       setPendingBackup(null);
       setBackupPassword("");
-      setRevealedId(null);
-      setRevealedSeed("");
+      setSeed("");
+      hideSeed();
+      // Keep a just-entered first account only until initial password setup.
+      if (hasPassword) {
+        setPendingAccount(null);
+        setShowPasswordSetup(false);
+      }
     }
-  }, [encryptionKey]);
+    return () => {
+      revealRequest.current += 1;
+      clearTimeout(revealTimer.current);
+    };
+  }, [encryptionKey, hasPassword]);
 
   useEffect(() => {
-    const loadBalances = async() => {
-      console.log("Loading balances for these accounts", accounts.length, "accounts");
+    let cancelled = false;
+    const loadBalances = async () => {
       if (accounts.length === 0) {
         setBalances({});
+        setLoadingBalances(false);
         return;
       }
-
+      setBalances({});
       setLoadingBalances(true);
-
       try {
-        const results = await Promise.all(
-          accounts.map(async (account) => {
-            try {
-              const balance = await getBalance(account.address);
-              console.log("Balance for", account.label, "=", balance);
-              return {
-                address: account.address,
-                balance
-              };
-            } catch {
-              return {
-                address: account.address,
-                balance: null
-              };
-            }
-          })
-        );
-
-        const nextBalances = {};
-
-        results.forEach((item) => {
-          nextBalances[item.address] = item.balance;
-        });
-
-        setBalances(nextBalances);
-        console.log("Balances loaded", nextBalances);
+        const results = await Promise.all(accounts.map(async (account) => {
+          try {
+            return [account.address, await getBalance(account.address)];
+          } catch {
+            return [account.address, null];
+          }
+        }));
+        if (!cancelled) setBalances(Object.fromEntries(results));
       } finally {
-        setLoadingBalances(false);
+        if (!cancelled) setLoadingBalances(false);
       }
     };
-
     loadBalances();
+    return () => { cancelled = true; };
   }, [accounts]);
 
   useEffect(() => {
-    if (!pendingAccount || !encryptionKey) {
-      return;
-    }
-
-    const storePendingAccount = async() => {
+    if (!pendingAccount || !isKeyCurrent(encryptionKey) || accountBusyRef.current) return;
+    accountBusyRef.current = true;
+    setAccountBusy(true);
+    const storePendingAccount = async () => {
       try {
         await addAccount(pendingAccount);
+      } catch (err) {
+        setError(err.message || "Unable to save pending account");
+      } finally {
         setPendingAccount(null);
-      } catch(err) {
-        console.error("Failed to store pending account:", err);
+        accountBusyRef.current = false;
+        setAccountBusy(false);
       }
     };
     storePendingAccount();
@@ -367,6 +362,9 @@ const onImport = () => {
 
   return (
     <div className="grid gap-6">
+      {storageError && (
+        <div role="alert" className="text-sm text-rose-400">{storageError}</div>
+      )}
       <Card>
         <CardHeader>
           <CardTitle>Accounts</CardTitle>
@@ -396,7 +394,10 @@ const onImport = () => {
 
           <div className="grid gap-1">
             <Label>Seed (signing wallet import)</Label>
-            <Input
+            <input
+              type="password"
+              autoComplete="off"
+              className="w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
               value={seed}
               onChange={(e) => setSeed(e.target.value)}
               placeholder="sEd..."
@@ -431,19 +432,23 @@ const onImport = () => {
 
 
         <CardFooter className="flex flex-wrap gap-3">
-          <Button onClick={onAdd} disabled={!canAdd}>
+          <Button onClick={onAdd} disabled={!canAdd || accountBusy || showPasswordSetup}>
             Add watch-only account - can receive but not send XRP
           </Button>
 
-          <Button variant="secondary" onClick={onGenerate}>
+          <Button variant="secondary" onClick={onGenerate} disabled={accountBusy || showPasswordSetup}>
             Generate Testnet Wallet
           </Button>
 
-          <Button variant="secondary" onClick={onImport}>
+          <Button variant="secondary" onClick={onImport} disabled={!canImport || accountBusy || showPasswordSetup}>
             Import by Seed
           </Button>
 
-          <Button variant="ghost" onClick={onClear}>
+          <Button variant="ghost" onClick={() => {
+            onClear();
+            setPendingAccount(null);
+            setShowPasswordSetup(false);
+          }} disabled={accountBusy}>
             Clear
           </Button>
         </CardFooter>
@@ -581,10 +586,6 @@ const onImport = () => {
           {sortedAccounts.map((a) => {
             const active = a.id === activeId;
 
-            if (active) {
-              console.log("UI active account:", a.label, a.id);
-            }
-
             return(
               <div
                 key={a.id}
@@ -597,10 +598,7 @@ const onImport = () => {
                   type="button"
                   className="text-left"
 
-                  onClick={() => {
-                    console.log("Account clicked:", a.label, a.id);
-                    selectAccount(a.id);
-                  }}
+                  onClick={() => selectAccount(a.id)}
                   title="Select this account"
                 >
                   <div className="flex items-center gap-2 font-semibold text-slate-100">
@@ -637,7 +635,7 @@ const onImport = () => {
                     }
                   </div>
 
-                  {canSign(a) && revealedId === a.id && (
+                  {isKeyCurrent(encryptionKey) && a.encryptedSeed && revealedId === a.id && (
                     <div className="mt-2 rounded-md border border-amber-500/30 bg-amber-500/10 
                       p-2 text-xs break-all text-amber-200">
                         {revealedSeed}
@@ -665,6 +663,7 @@ const onImport = () => {
                       <button
                         type="button"
                         className="text-xs text-amber-400 hover:text-amber-200"
+                        disabled={!encryptionKey || !a.encryptedSeed}
                         onClick={() => toggleReveal(a)}
                       >
                         {revealedId === a.id ? "Hide seed" : "Reveal seed"}
@@ -673,6 +672,7 @@ const onImport = () => {
                       <button
                         type="button"
                         className="text-xs text-amber-400 hover:text-amber-200"
+                        disabled={!encryptionKey || !a.encryptedSeed}
                         onClick={() => copySeed(a)}
                       >
                         {copiedId === a.id ? "Copied!" : "Copy seed"}
@@ -693,7 +693,12 @@ const onImport = () => {
                     className="text-xs text-slate-500 hover:text-rose-300 transition"
                     onClick={() => {
                       if (window.confirm(`Remove ${a.label}?`)) {
-                        removeAccount(a.id);
+                        try {
+                          if (revealedId === a.id) hideSeed();
+                          removeAccount(a.id);
+                        } catch (err) {
+                          setError(err.message || "Unable to remove account");
+                        }
                       }
                     }} 
                   >
